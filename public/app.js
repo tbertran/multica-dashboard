@@ -43,8 +43,8 @@ const segMine = document.getElementById('seg-mine');
 const issueFilterInput = document.getElementById('issue-filter');
 const autoScrollCheckbox = document.getElementById('auto-scroll');
 const statWorking = document.getElementById('stat-working');
-const statAgents = document.getElementById('stat-agents');
 const statOpen = document.getElementById('stat-open');
+const statBlocked = document.getElementById('stat-blocked');
 const connEl = document.getElementById('conn');
 const menuEl = document.getElementById('menu');
 const menuToggle = document.getElementById('menu-toggle');
@@ -330,8 +330,8 @@ function renderIssueTree() {
   issueTree.scrollTop = scrollTop;
   const shownLive = [...relevantLiveIds].filter(([issueId]) => byId.has(issueId));
   statWorking.textContent = shownLive.length;
-  statAgents.textContent = new Set(shownLive.map(([, agentId]) => agentId)).size;
-  statOpen.textContent = issues.length;
+  statOpen.textContent = issues.filter((i) => i.status !== 'backlog' && i.status !== 'blocked').length;
+  statBlocked.textContent = issues.filter((i) => i.status === 'blocked').length;
 }
 
 function renderIssueNode(issue, byParent, depth, keep, liveIds) {
