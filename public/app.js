@@ -56,6 +56,8 @@ const commentButton = commentForm.querySelector('button');
 
 let agents = new Map();          // id -> agent
 let workingIssueIds = new Map(); // issue_id -> agent_id
+// Autopilot runs (PR Gate, Watchdog) carry no issue, so counting issues undercounts what Multica runs.
+let runningTaskCounts = new Map(); // agent_id -> running_task_count
 let issues = [];
 let selectedIssueId = null;
 let selectedTaskId = null;
@@ -171,8 +173,10 @@ async function refreshAll() {
   ]);
   agents = new Map(agentList.map((a) => [a.id, a]));
   workingIssueIds = new Map();
+  runningTaskCounts = new Map();
   for (const w of working) {
     for (const issueId of w.issue_ids || []) workingIssueIds.set(issueId, w.id);
+    runningTaskCounts.set(w.id, w.running_task_count ?? (w.issue_ids || []).length);
   }
   issues = issueList;
   if (selectedIssueId && !issues.some((i) => i.id === selectedIssueId)) resetTranscript();
@@ -195,7 +199,7 @@ function visibleWorkingIssueIds() {
 
 function renderAgentBar() {
   agentChips.innerHTML = '';
-  const workingAgentIds = [...new Set(workingIssueIds.values())];
+  const workingAgentIds = [...runningTaskCounts.keys()].filter((id) => runningTaskCounts.get(id) > 0);
   agentBarShowAll.hidden = !hiddenAgentIds.size;
   if (!workingAgentIds.length) {
     agentChips.innerHTML = '<span class="empty">No agents currently working</span>';
@@ -204,7 +208,7 @@ function renderAgentBar() {
   for (const id of workingAgentIds) {
     const agent = agents.get(id);
     if (!agent) continue;
-    const taskCount = [...workingIssueIds.values()].filter((a) => a === id).length;
+    const taskCount = runningTaskCounts.get(id);
     const chip = document.createElement('div');
     chip.className = 'agent-chip' + (hiddenAgentIds.has(id) ? ' hidden-agent' : '');
     chip.title = `${agent.name} — ${hiddenAgentIds.has(id) ? 'hidden, tap to show' : 'tap to hide'}`;
@@ -261,7 +265,19 @@ function liveKeepSet(byId, liveIds) {
   return keep;
 }
 
-function isMine(issue) {
+// Only the root of a delivery carries the requester line; its sub-issues are
+// created by agents with an Origin that can be a different ticket entirely, so
+// ownership has to be inherited from the ancestors.
+function isMine(issue, byId) {
+  const seen = new Set();
+  for (let cur = issue; cur && !seen.has(cur.id); cur = cur.parent_issue_id ? byId.get(cur.parent_issue_id) : null) {
+    if (matchesMine(cur)) return true;
+    seen.add(cur.id);
+  }
+  return false;
+}
+
+function matchesMine(issue) {
   if (issue.creator_type === 'member') return issue.creator_id === meId;
   if (mine.agentNameRe && issue.creator_type === 'agent' && mine.agentNameRe.test(agents.get(issue.creator_id)?.name || '')) return true;
   if (mine.descriptionRe && mine.descriptionRe.test(issue.description || '')) return true;
@@ -275,7 +291,7 @@ function filterToMine(liveIds, byId) {
   const filtered = new Map();
   for (const [issueId, agentId] of liveIds) {
     const issue = byId.get(issueId);
-    if (issue && isMine(issue)) filtered.set(issueId, agentId);
+    if (issue && isMine(issue, byId)) filtered.set(issueId, agentId);
   }
   return filtered;
 }
@@ -329,9 +345,27 @@ function renderIssueTree() {
   }
   issueTree.scrollTop = scrollTop;
   const shownLive = [...relevantLiveIds].filter(([issueId]) => byId.has(issueId));
-  statWorking.textContent = shownLive.length;
+  statWorking.textContent = onlyMine || issueFilterText
+    ? shownLive.length
+    : [...runningTaskCounts].filter(([id]) => !hiddenAgentIds.has(id)).reduce((sum, [, n]) => sum + n, 0);
   statOpen.textContent = issues.filter((i) => i.status !== 'backlog' && i.status !== 'blocked').length;
   statBlocked.textContent = issues.filter((i) => i.status === 'blocked').length;
+  reportState();
+}
+
+const clientId = Math.random().toString(36).slice(2);
+let reportTimer = null;
+function reportState() {
+  if (reportTimer) return;
+  reportTimer = setTimeout(() => {
+    reportTimer = null;
+    const rows = [...issueTree.querySelectorAll('.issue-row')].map((r) => `${r.classList.contains('is-live') ? 'LIVE' : 'ctx'} ${(r.innerText.match(/ENG-\d+/) || [''])[0]}`);
+    fetch('/api/client-report', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientId, bootPid, onlyMine, hasMatchesMine: typeof matchesMine === 'function', hasLoadConfig: typeof loadConfig === 'function', originIds: mine.originIds.size, descriptionRe: mine.descriptionRe && mine.descriptionRe.source.slice(0, 120), meId, issues: issues.length, live: workingIssueIds.size, rows }),
+    }).catch(() => {});
+  }, 1000);
 }
 
 function renderIssueNode(issue, byParent, depth, keep, liveIds) {
@@ -617,6 +651,7 @@ document.getElementById('restart-server').addEventListener('click', async (e) =>
 });
 
 let ws;
+let bootPid = null;
 let refreshTimer = null;
 function scheduleRefresh() {
   if (refreshTimer) return;
@@ -637,8 +672,11 @@ function connectWS() {
   // A tab left open across the local server dying and coming back (a crash,
   // an overnight sleep/wake) would otherwise keep showing whatever was in
   // memory from before the outage — nothing else re-polls on reconnect.
-  ws.addEventListener('open', () => {
+  ws.addEventListener('open', async () => {
     setConn('live', 'Live');
+    const { pid } = await getJSON('/api/boot');
+    if (bootPid && pid !== bootPid) return location.reload();
+    bootPid = pid;
     refreshAll().catch((err) => console.error(err));
   });
   ws.addEventListener('message', (ev) => {
