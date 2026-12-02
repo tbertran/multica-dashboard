@@ -97,13 +97,27 @@ async function mineConfig() {
   };
 }
 
+const clientReports = new Map();
+
 async function handler(req, res) {
   const url = new URL(req.url, `http://${req.headers.host}`);
+  if (url.pathname === '/api/client-report') {
+    if (req.method === 'POST') {
+      const report = await readJSONBody(req);
+      clientReports.set(report.clientId, { ...report, receivedAt: new Date().toISOString(), ua: req.headers['user-agent'], from: req.socket.remoteAddress });
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    return sendJSON(res, async () => [...clientReports.values()]);
+  }
   if (url.pathname === '/api/open') return openExternal(res, url.searchParams.get('url'));
   if (url.pathname === '/api/boot') return sendJSON(res, async () => ({ pid: process.pid }));
   if (url.pathname === '/api/restart' && req.method === 'POST') {
     res.writeHead(204);
-    res.end(() => process.exit(0));
+    // process.exit() has hung here on Windows after the listener closed, leaving a live process the
+    // supervisor waits on forever; terminate outright instead.
+    res.end(() => process.kill(process.pid, 'SIGKILL'));
     return;
   }
   if (url.pathname === '/api/config') return sendJSON(res, async () => {

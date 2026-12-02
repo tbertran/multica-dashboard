@@ -5,14 +5,24 @@
 $appDir = Split-Path -Parent $PSScriptRoot
 $port = 4175
 $node = (Get-Command node -ErrorAction Stop).Source
+# A child that is alive but not listening this long is stuck, not starting: on 2026-12-01 a restart's
+# process.exit() hung with the port already closed, and waiting on it kept the dashboard down for good.
+$startGraceSeconds = 60
 
 $current = $null
+$startedAt = $null
 
 while ($true) {
     $listening = Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
-    $stillStarting = $current -and -not $current.HasExited
-    if (-not $listening -and -not $stillStarting) {
-        $current = Start-Process -FilePath $node -ArgumentList "src\server.js" -WorkingDirectory $appDir -WindowStyle Hidden -PassThru
+    if (-not $listening) {
+        if ($current -and -not $current.HasExited -and ((Get-Date) - $startedAt).TotalSeconds -ge $startGraceSeconds) {
+            Stop-Process -Id $current.Id -Force -ErrorAction SilentlyContinue
+            $current.WaitForExit(5000) | Out-Null
+        }
+        if (-not $current -or $current.HasExited) {
+            $current = Start-Process -FilePath $node -ArgumentList "src\server.js" -WorkingDirectory $appDir -WindowStyle Hidden -PassThru
+            $startedAt = Get-Date
+        }
     }
     Start-Sleep -Seconds 15
 }
