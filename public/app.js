@@ -445,7 +445,8 @@ async function selectIssue(issue) {
     const agentName = agent?.name || agentId;
     setTranscriptTitle(issue.title, issue, `${idHtml}<span class="sep">·</span><span>${agent ? agentAvatar(agent) : ''} ${escapeHtml(chipLabel(agentName))}</span><span class="live-pill"><i></i>Live</span>`);
     const messages = await getJSON(`/api/tasks/${task.id}/messages`);
-    for (const m of messages.filter((m) => NARRATION_TYPES.has(m.type))) appendMessage(m);
+    lastMessage = null;
+    for (const m of messages.sort((a, b) => a.seq - b.seq)) appendMessage(m);
     ws?.send(JSON.stringify({ type: 'subscribe', scope: 'task', id: task.id }));
   } else {
     const reason = agentId ? 'no running task found' : 'no active agent session';
@@ -536,15 +537,33 @@ function relativeTime(iso) {
   return `${Math.round(s / 3600)}h ago`;
 }
 
+// Multica streams one assistant reply as many small text messages, one per
+// token batch; a run of text messages with nothing else between them (by seq)
+// is one reply, so it renders as one card.
+let lastMessage = null;
+
 function appendMessage(m) {
+  const previous = lastMessage;
+  if (previous && m.seq <= previous.seq) return;
+  const continuesReply = m.type === 'text' && previous?.type === 'text' && previous.el?.isConnected && m.seq === previous.seq + 1;
+  lastMessage = { seq: m.seq, type: m.type, el: null, text: '' };
   if (!NARRATION_TYPES.has(m.type)) return;
+  const chunk = m.content || m.output || '';
+  if (continuesReply) {
+    lastMessage.el = previous.el;
+    lastMessage.text = previous.text + chunk;
+    previous.el.querySelector('.body').innerHTML = renderMarkdown(lastMessage.text);
+    if (autoScroll) transcriptLog.scrollTop = transcriptLog.scrollHeight;
+    return;
+  }
   const empty = transcriptLog.querySelector('.transcript-empty');
   if (empty) empty.remove();
   const el = document.createElement('div');
   el.className = 'narration';
-  const text = m.content || m.output || '';
-  el.innerHTML = `<div class="body">${renderMarkdown(text)}</div><div class="time">${escapeHtml(relativeTime(m.created_at))}</div>`;
+  el.innerHTML = `<div class="body">${renderMarkdown(chunk)}</div><div class="time">${escapeHtml(relativeTime(m.created_at))}</div>`;
   transcriptLog.appendChild(el);
+  lastMessage.el = el;
+  lastMessage.text = chunk;
   if (autoScroll) transcriptLog.scrollTop = transcriptLog.scrollHeight;
 }
 
